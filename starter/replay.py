@@ -16,7 +16,7 @@ def realtime_drop_rate(latencies_ms: np.ndarray, budget_ms: float = 33.3) -> flo
     lat = np.asarray(latencies_ms, dtype=float).ravel()
     if len(lat) == 0:
         return 0.0
-    return 1.0 if float(np.mean(lat)) > budget_ms else 0.0
+    return float(np.mean(lat > budget_ms))
 
 
 def validate_manifest(manifest: dict) -> dict:
@@ -25,7 +25,12 @@ def validate_manifest(manifest: dict) -> dict:
     Một trường được coi là thiếu nếu không có trong `manifest`, có giá trị `None`, hoặc là chuỗi rỗng sau `.strip()`.
     Trả về `{"valid": bool, "missing": list[str]}` (danh sách `missing` giữ đúng thứ tự trong REQUIRED_MANIFEST_KEYS).
     """
-    raise NotImplementedError("TODO CP1: validate_manifest")
+    missing = []
+    for key in REQUIRED_MANIFEST_KEYS:
+        value = manifest.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            missing.append(key)
+    return {"valid": not missing, "missing": missing}
 
 
 def compare_replay_outputs(
@@ -41,7 +46,17 @@ def compare_replay_outputs(
         - "mismatch_ratio" : float (tỷ lệ phần tử có |new - ref| > atol).
     Nếu hai mảng khác kích thước thì ném `ValueError`.
     """
-    raise NotImplementedError("TODO CP1: compare_replay_outputs")
+    ref = np.asarray(ref_scores, dtype=float)
+    new = np.asarray(new_scores, dtype=float)
+    if ref.shape != new.shape:
+        raise ValueError("Hai mảng điểm phải có cùng kích thước")
+    diff = np.abs(new - ref)
+    within = diff <= atol
+    return {
+        "within_tol": bool(np.all(within)),
+        "max_abs_diff": float(np.max(diff, initial=0.0)),
+        "mismatch_ratio": float(np.mean(~within)) if diff.size else 0.0,
+    }
 
 
 def perception_slice_diff(
@@ -57,4 +72,11 @@ def perception_slice_diff(
         - "regressed_slices" : danh sách tên lát cắt (sắp xếp chữ cái) bị tụt quá ngưỡng (`delta < -max_regression`).
         - "mean_delta"       : trung bình cộng các delta.
     """
-    raise NotImplementedError("TODO CP1: perception_slice_diff")
+    deltas = {name: float(v2_recalls[name] - v1_recalls[name])
+              for name in sorted(v1_recalls.keys() & v2_recalls.keys())}
+    return {
+        "deltas": deltas,
+        "min_delta": min(deltas.values(), default=0.0),
+        "regressed_slices": [name for name, delta in deltas.items() if delta < -max_regression],
+        "mean_delta": float(np.mean(list(deltas.values()))) if deltas else 0.0,
+    }

@@ -9,7 +9,7 @@ def stress_degradation_drop(success_0ms: float, success_200ms: float) -> float:
 
     Giá trị DƯƠNG nghĩa là hệ thống bị tụt hiệu năng dưới áp lực độ trễ (ví dụ 0.90 -> 0.58 => drop = +0.32).
     """
-    return float(success_200ms) - float(success_0ms)
+    return float(success_0ms) - float(success_200ms)
 
 
 def evaluate_release_gate(evidence: dict, thresholds: dict) -> dict:
@@ -41,7 +41,25 @@ def evaluate_release_gate(evidence: dict, thresholds: dict) -> dict:
 
     Trả về `{"passed_all": bool, "rules": dict[str, bool], "failed_rules": list[str], "decision": str}`.
     """
-    raise NotImplementedError("TODO CP5: evaluate_release_gate")
+    rules = {
+        "R1_replay_reproducible": evidence["manifest_valid"] and evidence["replay_within_tol"],
+        "R2_realtime_latency": evidence["frame_drop_rate"] <= thresholds["max_frame_drop_rate"],
+        "R3_slice_non_regression": evidence["min_slice_delta"] >= -thresholds["max_slice_regression"],
+        "R4_closed_loop_wilson": evidence["closed_loop_wilson_low"] >= thresholds["min_wilson_low"],
+        "R5_scenario_grid_safety": evidence["reactive_grid_crash_rate"] <= thresholds["max_grid_crash_rate"],
+        "R6_latency_robustness": evidence["stress_200ms_success"] >= thresholds["min_stress_200ms_success"],
+    }
+    rules = {name: bool(passed) for name, passed in rules.items()}
+    failed = [name for name, passed in rules.items() if not passed]
+    rollback = (
+        evidence["min_slice_delta"] < thresholds["rollback_slice_delta"]
+        or evidence["reactive_grid_crash_rate"] > thresholds["rollback_crash_rate"]
+    )
+    if rollback:
+        decision = "ROLLBACK"
+    else:
+        decision = "HOLD" if failed else "PROMOTE"
+    return {"passed_all": not failed, "rules": rules, "failed_rules": failed, "decision": decision}
 
 
 def choose_release_plan(candidate_reports: dict[str, dict]) -> dict:
@@ -60,7 +78,20 @@ def choose_release_plan(candidate_reports: dict[str, dict]) -> dict:
     Trả về dict:
         `{"selected_candidate": str, "action": str, "promoted_candidates": list[str], "blocked_candidates": list[str]}`.
     """
-    raise NotImplementedError("TODO CP5: choose_release_plan")
+    promoted = sorted(name for name, report in candidate_reports.items()
+                      if report["gate"]["decision"] == "PROMOTE")
+    blocked = sorted(candidate_reports.keys() - set(promoted))
+    selected = "keep_v1"
+    if promoted:
+        best = max(candidate_reports[name]["closed_loop_wilson_low"] for name in promoted)
+        selected = next(name for name in promoted
+                        if best - candidate_reports[name]["closed_loop_wilson_low"] <= 1e-12)
+    return {
+        "selected_candidate": selected,
+        "action": "PROMOTE" if promoted else "HOLD_ALL",
+        "promoted_candidates": promoted,
+        "blocked_candidates": blocked,
+    }
 
 
 def tune_safety_shield(tuning_scenarios: list[dict], run_episode_fn) -> dict:
@@ -90,7 +121,36 @@ def tune_safety_shield(tuning_scenarios: list[dict], run_episode_fn) -> dict:
     Trả về dict:
         `{"shield_ttc_s": float, "shield_brake": float, "tuning_collision_rate": float, "tuning_mean_score": float}`.
     """
-    raise NotImplementedError("TODO CP5: tune_safety_shield")
+    best = None
+    for ttc in (0.8, 1.1, 1.4, 1.8, 2.4):
+        for brake in (1.6, 2.0, 2.3):
+            collisions = 0
+            score_sum = 0.0
+            for scenario in tuning_scenarios:
+                episode = run_episode_fn(
+                    "PercMLP", scenario, follower_mode="reactive", shield_ttc_s=ttc, shield_brake=brake
+                )
+                if episode["collided"]:
+                    collisions += 1
+                else:
+                    score_sum += (
+                        episode["progress"]
+                        * 0.8 ** episode.get("near_misses", 0)
+                        * 0.9 ** episode.get("hard_brakes", 0)
+                    )
+            count = len(tuning_scenarios)
+            rate = collisions / count if count else 0.0
+            score = score_sum / count if count else 0.0
+            if best is None or rate < best["tuning_collision_rate"] or (
+                rate == best["tuning_collision_rate"] and score > best["tuning_mean_score"] + 1e-9
+            ):
+                best = {
+                    "shield_ttc_s": ttc,
+                    "shield_brake": brake,
+                    "tuning_collision_rate": rate,
+                    "tuning_mean_score": score,
+                }
+    return best
 
 
 def safe_policy_action(obs: dict) -> float:
@@ -125,4 +185,28 @@ def safe_policy_action(obs: dict) -> float:
     Tiêu chí chấm phân bậc liên tục trên gói Release cuối buổi:
         Không va chạm + hoàn thành tiến độ lộ trình + hạn chế suýt va (`near_miss`) và phanh giật (`hard_brake`).
     """
-    raise NotImplementedError("TODO CP5: safe_policy_action")
+    speed = float(obs["v_ego"])
+    cruise = float(obs["v_cruise"])
+    cruise_command = 2.0 * (cruise - speed)
+    gap = obs["obs_gap"]
+    if gap is None:
+        return float(np.clip(cruise_command, -1.9, 1.0))
+
+    wet = obs["road_wet"]
+    braking = 1.15 if wet else 1.85
+    clearance = 0.32 if wet else 0.22
+    sensing_age = max(0.0, float(obs["obs_age_s"]))
+    response_time = max(0.0, float(obs["est_delay_s"])) + 0.10
+    lead_speed = max(0.0, float(obs["obs_v_lead"] or 0.0))
+    closing_speed = max(0.0, speed - lead_speed)
+    available = max(0.0, float(gap) - clearance - speed * sensing_age)
+
+    # Bound speed by the distance needed to coast through the delay and then brake.
+    reaction_speed = braking * response_time
+    stopping_speed = float(np.sqrt(reaction_speed ** 2 + 2 * braking * available)) - reaction_speed
+    headway_speed = lead_speed + available / (0.75 + response_time)
+    target_speed = min(stopping_speed, headway_speed)
+    command = min(cruise_command, (target_speed - speed) / max(response_time, 0.25))
+    if closing_speed > 0 and available < closing_speed * response_time + closing_speed ** 2 / (2 * braking):
+        command = min(command, -2.4 if wet else -1.9)
+    return float(np.clip(command, -2.4 if wet else -1.9, 1.0))
